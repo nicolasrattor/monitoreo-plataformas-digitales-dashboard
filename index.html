@@ -185,7 +185,19 @@ section.view.active{ display:block; animation:fadeIn .25s ease; }
 }
 @media (max-width:1000px){
   .grid-2, .grid-3{ grid-template-columns:1fr; }
-  .sidebar{ display:none; }
+  .layout{ flex-direction:column; }
+  .sidebar{
+    position:sticky; top:0; bottom:auto; width:auto; height:auto;
+    display:flex; flex-wrap:nowrap; overflow-x:auto; overflow-y:hidden;
+    padding:6px 60px 6px 6px; -webkit-overflow-scrolling:touch; scrollbar-width:none;
+  }
+  .sidebar::-webkit-scrollbar{ display:none; }
+  .sidebar .brand, .sidebar .sidebar-footer{ display:none; }
+  .sidebar .nav-item{
+    flex:0 0 auto; white-space:nowrap; padding:9px 12px; font-size:13px;
+    border-left:none; border-bottom:3px solid transparent; border-radius:8px;
+  }
+  .sidebar .nav-item.active{ border-left:none; border-bottom-color:#fff; }
   .main{ margin-left:0; padding:20px; }
 }
 
@@ -621,6 +633,7 @@ navItems.forEach(item => {
     item.classList.add('active');
     document.querySelectorAll('section.view').forEach(v => v.classList.remove('active'));
     document.getElementById('view-' + item.dataset.view).classList.add('active');
+    if (window.innerWidth <= 1000) { item.scrollIntoView({inline:'center', block:'nearest'}); window.scrollTo(0,0); }
   });
 });
 
