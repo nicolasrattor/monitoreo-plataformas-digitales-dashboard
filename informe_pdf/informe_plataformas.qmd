@@ -1,0 +1,629 @@
+---
+title: "Monitoreo mensual del empleo de plataformas digitales"
+subtitle: "Hacia una regulación laboral efectiva para los trabajadores de plataformas digitales"
+author: "Nicolás Ratto"
+date: today
+date-format: "D [de] MMMM [de] YYYY"
+lang: es
+crossref:
+  tbl-title: "Tabla"
+  fig-title: "Figura"
+format:
+  pdf:
+    documentclass: article
+    papersize: letter
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    pdf-engine: xelatex
+    fontsize: 11pt
+    fig-pos: "H"
+    tbl-cap-location: top
+    colorlinks: true
+    geometry:
+      - margin=2.5cm
+    include-in-header:
+      text: |
+        \usepackage{float}
+        \floatplacement{table}{H}
+        \usepackage{graphicx}
+        \usepackage{titling}
+        \pretitle{\begin{center}\includegraphics[width=2cm]{logo.png}\\[1cm]\LARGE}
+        \posttitle{\par\end{center}}
+execute:
+  echo: false
+  warning: false
+  message: false
+fig-format: png
+fig-dpi: 300
+fig-width: 7
+fig-height: 3.1
+editor: source
+---
+
+<!-- ===========================================================================
+Replica en PDF el dashboard
+https://nicolasrattor.github.io/monitoreo-plataformas-digitales-dashboard/
+
+Todas las cifras se recalculan desde los microdatos:
+  input/data/ano=YYYY/mes_central=M/part-0.parquet   ENE (INE)
+  input/esi_2020-personas.rdata ... esi_2025_personas.rdata   ESI (INE)
+Paquetes: arrow, dplyr, tidyr, ggplot2, scales, knitr, survey, srvyr, matrixStats
+
+Para actualizar: agregar el nuevo trimestre en input/data y presionar Render.
+Las cifras cambian solas; conviene releer los textos de interpretación.
+=========================================================================== -->
+
+```{r}
+#| label: preparacion
+#| include: false
+options(scipen = 999, survey.lonely.psu = "certainty")
+library(arrow); library(dplyr); library(tidyr); library(ggplot2)
+library(scales); library(knitr); library(srvyr)
+
+# Funciona desde informe_pdf/ o desde la raíz del proyecto
+RAIZ <- if (dir.exists("input/data")) "." else ".."
+
+# --- Formatos ---------------------------------------------------------------
+miles <- function(x) format(round(x), big.mark = ".", decimal.mark = ",", scientific = FALSE, trim = TRUE)
+pc    <- function(x, d = 2) paste0(formatC(x, format = "f", digits = d, big.mark = ".", decimal.mark = ","), "%")
+pesos <- function(x) paste0("\\$", miles(x))
+MES   <- c("ene","feb","mar","abr","may","jun","jul","ago","sep","oct","nov","dic")
+MESL  <- c("enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre")
+mes_n <- function(p) as.integer(format(p, "%m"))
+ano_n <- function(p) as.integer(format(p, "%Y"))
+rodea <- function(p) (mes_n(p) + c(-2, -1, 0)) %% 12 + 1
+trim_corto <- function(p) paste0(MES[rodea(p)[1]], "-", MES[rodea(p)[3]], " ", ano_n(p))
+trim_largo <- function(p) paste0(MESL[rodea(p)[1]], " - ", MESL[rodea(p)[3]], " de ", ano_n(p))
+trim_sigla <- function(p) paste0(paste(toupper(substr(MES[rodea(p)], 1, 1)), collapse = ""), " ", ano_n(p))
+mes_largo  <- function(p) paste(MESL[mes_n(p)], "de", ano_n(p))
+meses_antes <- function(p, n) seq(p, by = paste0("-", n, " months"), length.out = 2)[2]
+enumera <- function(x) if (length(x) < 2) x else paste(paste(head(x, -1), collapse = ", "), "y", tail(x, 1))
+
+# --- Estilo de gráficos -----------------------------------------------------
+AZUL <- "#2C3E50"; ROJO <- "#E74C3C"; NARANJA <- "#E8743B"; VERDE <- "#4FB892"; GRIS <- "#C9CED6"; CELESTE <- "#3B6EF6"
+theme_set(theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom", legend.title = element_blank(),
+        axis.text = element_text(color = "gray30"), plot.caption = element_text(size = 7.5, color = "gray50", hjust = 0)))
+FUENTE <- "Fuente: elaboración propia en base a ENE (INE)."
+num_es <- label_number(big.mark = ".", decimal.mark = ",")
+pct_es <- function(x) paste0(format(x, decimal.mark = ",", trim = TRUE), "%")
+
+linea <- function(d, y, color, ylab = "Número de personas") {
+  ggplot(d, aes(periodo, .data[[y]])) + geom_line(linewidth = .7, color = color) +
+    geom_point(size = .9, color = color) + scale_y_continuous(labels = num_es) +
+    scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+    labs(x = NULL, y = ylab, caption = FUENTE) + theme(panel.grid.major.x = element_blank())
+}
+barras <- function(d, color = AZUL, d_lab = 1) {   # columnas: etiqueta, valor
+  ggplot(d, aes(valor, factor(etiqueta, rev(unique(etiqueta))))) + geom_col(fill = color, width = .7) +
+    geom_text(aes(label = pc(valor, d_lab)), hjust = -.15, size = 2.8, color = "gray25") +
+    scale_x_continuous(labels = pct_es, expand = expansion(c(0, .12))) +
+    labs(x = NULL, y = NULL, caption = FUENTE) + theme(panel.grid.major.y = element_blank())
+}
+apiladas <- function(d, colores) {                 # columnas: etiqueta, quien (factor), valor
+  d$quien <- factor(d$quien, names(colores))
+  ggplot(d, aes(valor, factor(etiqueta, rev(unique(etiqueta))), fill = quien)) +
+    geom_col(width = .65, position = position_stack(reverse = TRUE)) +
+    geom_text(aes(label = ifelse(valor >= 9, paste0(round(valor), "%"), ""), color = quien),
+              position = position_stack(vjust = .5, reverse = TRUE), size = 2.8, show.legend = FALSE) +
+    scale_fill_manual(values = colores) +
+    scale_color_manual(values = setNames(c("white", rep("gray10", length(colores) - 1)), names(colores))) +
+    scale_x_continuous(labels = pct_es, expand = expansion(c(0, .02))) +
+    labs(x = NULL, y = NULL, caption = FUENTE) + theme(panel.grid.major.y = element_blank())
+}
+tabla <- function(d, col, align)
+  kable(d, format = "latex", col.names = col, align = strsplit(align, "")[[1]], booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+```{r}
+#| label: marcas
+#| include: false
+# Identificación de empresas en el campo abierto pd_especifique.
+# La respuesta puede traer varias plataformas separadas solo por un espacio.
+MULTI <- c("UBER EATS" = "UBER EATS", "PEDIDOS YA" = "PEDIDOS YA", "PEDIDOSYA" = "PEDIDOS YA",
+  "MERCADO LIBRE" = "MERCADOLIBRE", "PICKER UP" = "PICKER UP", "TIME JOBS" = "TIME JOBS",
+  "JUMBO SHOPPERS" = "JUMBO SHOPPERS", "META ADS" = "META ADS", "EASY PROP" = "EASY PROP",
+  "EASY TAXI" = "EASY TAXI", "CAMION GO" = "CAMION GO", "URBAN WRITERS" = "URBAN WRITERS",
+  "SEX PATAGONIA" = "SEX PATAGONIA", "SAWU FIVER" = "SAWU",
+  "MUNICIPALIDAD DE CONDES" = "MUNICIPALIDAD DE LAS CONDES")
+MAX_N <- max(lengths(strsplit(names(MULTI), " ")))
+ALIAS <- c("WATTASPP" = "WHATSAPP", "WSP" = "WHATSAPP", "FIVER" = "FIVERR", "YAPO" = "YAPO.CL")
+EXPAND <- list("INSTAGRAMWSP" = c("INSTAGRAM", "WHATSAPP"))
+# Fuera del universo Ley 21.431: redes sociales, contenido, alojamiento,
+# servicios profesionales y educación online, y publicidad.
+EXCLUIR <- c("INSTAGRAM","FACEBOOK","WHATSAPP","MARKETPLACE","TIKTOK","TELEGRAM","TWITTER",
+  "YOUTUBE","TWITCH","SPOTIFY","ONLYFANS","CHATURBATE","CAM4","ARSMATE","SEX PATAGONIA","VGEN",
+  "AIRBNB","BOOKING","DOCTORALIA","PREPLY","SUPERPROF","CLASSGAP","ENCUADRADO","FIVERR",
+  "URBAN WRITERS","META ADS")
+
+marcas <- function(texto) {
+  if (is.na(texto) || !nzchar(texto)) return(character(0))
+  tk <- strsplit(trimws(gsub("[,/]", " ", toupper(texto))), " +")[[1]]
+  out <- character(0); i <- 1
+  while (i <= length(tk)) {
+    hit <- NULL; nmax <- min(MAX_N, length(tk) - i + 1)
+    if (nmax >= 2) for (n in nmax:2) {
+      fr <- paste(tk[i:(i + n - 1)], collapse = " ")
+      if (fr %in% names(MULTI)) { hit <- MULTI[[fr]]; paso <- n; break }
+    }
+    if (is.null(hit)) {
+      paso <- 1
+      hit <- if (tk[i] %in% names(EXPAND)) EXPAND[[tk[i]]] else if (tk[i] %in% names(ALIAS)) ALIAS[[tk[i]]] else tk[i]
+    }
+    out <- union(out, hit); i <- i + paso
+  }
+  # Facebook Marketplace se cuenta como una sola marca
+  if (all(c("MARKETPLACE", "FACEBOOK") %in% out)) out <- setdiff(out, "FACEBOOK")
+  out
+}
+marcas_ley <- function(t) setdiff(marcas(t), EXCLUIR)
+primera <- function(x) if (length(x)) x[1] else ""
+# Se evalúa solo sobre los textos distintos
+sobre_unicos <- function(v, f, tipo) {
+  v <- as.character(v); v[is.na(v)] <- ""; u <- unique(v)
+  vapply(u, f, tipo, USE.NAMES = FALSE)[match(v, u)]
+}
+es_ley        <- function(v) sobre_unicos(v, function(t) length(marcas_ley(t)) > 0, logical(1))
+primera_marca <- function(v) sobre_unicos(v, function(t) primera(marcas(t)), character(1))
+primera_ley   <- function(v) sobre_unicos(v, function(t) primera(marcas_ley(t)), character(1))
+```
+
+```{r}
+#| label: datos
+#| include: false
+archivos <- list.files(file.path(RAIZ, "input/data"), "\\.parquet$", recursive = TRUE, full.names = TRUE)
+ruta <- function(a, m) archivos[grepl(sprintf("ano=%d/mes_central=%d/", a, m), archivos)]
+archivos <- archivos[as.integer(sub(".*ano=(\\d{4}).*", "\\1", archivos)) >= 2020]
+ds <- open_dataset(archivos)
+
+ocupados <- ds %>% filter(activ == 1) %>% group_by(periodo) %>%
+  summarise(ocupados = sum(fact_cal, na.rm = TRUE)) %>% collect() %>%
+  mutate(periodo = as.Date(periodo)) %>% filter(periodo >= as.Date("2020-02-01")) %>% arrange(periodo)
+
+d <- ds %>% filter(plataformas_digitales == 1 | sda_pd == 1) %>%
+  select(periodo, fact_cal, plataformas_digitales, pd_especifique, sexo, region, nacionalidad,
+         tramo_edad, ocup_form, b1, categoria_ocupacion, sda_pd, sda_pd_especifique) %>%
+  collect() %>% mutate(periodo = as.Date(periodo), pd1 = plataformas_digitales %in% 1) %>%
+  filter(periodo >= as.Date("2020-02-01"))
+
+ley <- d %>% filter(pd1, es_ley(pd_especifique))                                 # 1ª ocupación, Ley 21.431
+seg <- d %>% filter(sda_pd %in% 1, !pd1, es_ley(sda_pd_especifique))             # solo 2ª ocupación
+
+suma <- function(x, n) x %>% group_by(periodo) %>% summarise("{n}" := sum(fact_cal))
+serie <- ocupados %>% left_join(suma(filter(d, pd1), "todas"), "periodo") %>%
+  left_join(suma(ley, "ley"), "periodo") %>% left_join(suma(seg, "segunda"), "periodo") %>%
+  mutate(across(c(todas, ley, segunda), ~ coalesce(.x, 0)), ambas = ley + segunda,
+         pct_todas = round(todas / ocupados * 100, 2), pct_ley = round(ley / ocupados * 100, 2))
+
+ULT <- max(serie$periodo); N_PER <- nrow(serie); u <- serie[N_PER, ]; h <- serie[N_PER - 12, ]
+INI12 <- meses_antes(ULT, 11)
+prom_ano <- function(v, a) mean(serie[[v]][ano_n(serie$periodo) == a])
+
+# Participación de cada categoría por trimestre (en %), con ceros explícitos
+partic <- function(x, var, dig) x %>% filter(!is.na(.data[[var]])) %>%
+  group_by(periodo, cod = .data[[var]]) %>% summarise(w = sum(fact_cal), .groups = "drop") %>%
+  complete(periodo, cod, fill = list(w = 0)) %>%
+  group_by(periodo) %>% mutate(p = round(w / sum(w) * 100, dig)) %>% ungroup()
+prom_partic <- function(x, var, dig) partic(x, var, dig) %>% group_by(cod) %>% summarise(p = mean(p))
+ley12 <- filter(ley, periodo >= INI12)
+
+# Promedio mensual de ocupados por primera marca declarada
+top_marcas <- function(x, marca) tibble(marca = marca, w = x$fact_cal) %>% filter(marca != "") %>%
+  group_by(marca) %>% summarise(n = sum(w) / N_PER) %>% arrange(desc(n)) %>% head(10)
+```
+
+{{< pagebreak >}}
+
+# Resumen {.unnumbered}
+
+Cifras al último trimestre móvil disponible: `r trim_largo(ULT)`.
+
+```{r}
+#| label: tbl-resumen
+#| tbl-cap: "Principales indicadores"
+tabla(tibble(
+  a = c("Ocupados en plataformas (todas)", "Ocupados Ley 21.431 (1ª ocupación)", "Segunda ocupación Ley 21.431",
+        "Ley 21.431: 1ª + 2ª ocupación", "% de ocupados totales (Ley 21.431)", "% de ocupados totales (todas)"),
+  b = c(miles(u$todas), miles(u$ley), miles(u$segunda), miles(u$ambas), pc(u$pct_ley), pc(u$pct_todas)),
+  c = c(paste0("+", miles(round(u$todas) - round(h$todas)), " en 12 meses"),
+        paste0("+", miles(round(u$ley) - round(h$ley)), " en 12 meses"), "", "",
+        paste("desde", pc(prom_ano("pct_ley", 2022)), "en 2022"), paste("desde", pc(prom_ano("pct_todas", 2022)), "en 2022"))),
+  c("Indicador", "Valor", "Referencia"), "lrl")
+```
+
+# Introducción
+
+El presente documento consiste en un monitoreo mensual del empleo en el sector de las plataformas digitales de Chile, en base a la Encuesta Nacional de Empleo del Instituto Nacional de Estadísticas (INE). Esto, para el proyecto *Hacia una regulación laboral efectiva para los trabajadores de plataformas digitales*, en cooperación con la Fundación Friedrich Ebert en Chile.
+
+# Plataformas digitales
+
+```{r}
+#| include: false
+t1 <- filter(d, coalesce(pd_especifique, "") != "")
+top1 <- top_marcas(t1, primera_marca(t1$pd_especifique))
+```
+
+A todas las personas que reportan estar ocupadas en la semana de referencia, el INE les consulta si realizaron su trabajo a través de una plataforma digital de servicio: *¿Su trabajo lo realiza a través de una aplicación móvil o plataforma web?*. Si la respuesta es afirmativa, la persona debe indicar el nombre de la plataforma. La de mayor prevalencia es **`r tools::toTitleCase(tolower(top1$marca[1]))`**, utilizada en promedio por `r miles(top1$n[1])` personas mensuales para realizar su trabajo, seguida por `r enumera(paste0("**", tools::toTitleCase(tolower(top1$marca[2:4])), "**"))` (@tbl-empresas-todas). Quienes declaran realizar su trabajo a través de una plataforma digital sumaron **`r miles(u$todas)`** personas el último trimestre móvil reportado por el INE, un aumento de **`r miles(round(u$todas) - round(h$todas))`** personas respecto de hace un año (@fig-todas).
+
+```{r}
+#| label: fig-todas
+#| fig-cap: "Ocupados en plataformas digitales. Solo primera ocupación"
+linea(serie, "todas", AZUL)
+```
+
+```{r}
+#| label: tbl-empresas-todas
+#| tbl-cap: "Principales plataformas reportadas. Promedio de ocupados mensuales desde 2020"
+tabla(mutate(top1, n = miles(n)), c("Plataforma", "Ocupados (promedio mensual)"), "lr")
+```
+
+# Plataformas digitales georreferenciadas (Ley 21.431)
+
+```{r}
+#| include: false
+top2 <- { x <- filter(t1, es_ley(pd_especifique)); top_marcas(x, primera_ley(x$pd_especifique)) }
+```
+
+Filtrando las plataformas de redes sociales (Instagram, Facebook), de creación/difusión de contenido (Youtube, OnlyFans), de alojamiento (Airbnb, Booking), de servicios profesionales y educación online (Doctoralia, Preply, Fiverr) y de publicidad (Meta Ads), quedan las plataformas reguladas por la Ley 21.431, como **Uber** o **PedidosYa**. El filtro se aplica marca por marca: una persona entra al universo si al menos una de las plataformas que declara está regulada por la ley.
+
+En el último trimestre registrado, estos trabajadores alcanzaron las **`r miles(u$ley)`** personas (primera ocupación), un aumento de **`r miles(round(u$ley) - round(h$ley))`** personas en el último año (@fig-ley). Los trabajadores de plataformas digitales pasaron de representar un `r pc(prom_ano("pct_todas", 2022))` de los ocupados en 2022 a un `r pc(prom_ano("pct_todas", 2025))` en 2025 y un `r pc(prom_ano("pct_todas", 2026))` en lo que va de 2026. Los regulados por la Ley 21.431 pasaron de `r pc(prom_ano("pct_ley", 2022))` en 2022 a `r pc(prom_ano("pct_ley", 2026))` en 2026, representando en la última medición un **`r pc(u$pct_ley)`** de los ocupados totales (@fig-porcentaje).
+
+```{r}
+#| label: fig-ley
+#| fig-cap: "Ocupados en plataformas Ley 21.431. Solo primera ocupación"
+linea(serie, "ley", ROJO)
+```
+
+```{r}
+#| label: fig-porcentaje
+#| fig-cap: "Porcentaje de los ocupados totales que trabaja en plataformas digitales"
+serie %>% select(periodo, Todas = pct_todas, `Ley 21.431` = pct_ley) %>% pivot_longer(-periodo) %>%
+  ggplot(aes(periodo, value, color = name)) + geom_line(linewidth = .7) + geom_point(size = .9) +
+  scale_color_manual(values = c("Todas" = AZUL, "Ley 21.431" = ROJO)) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") + scale_y_continuous(labels = pct_es, limits = c(0, NA)) +
+  labs(x = NULL, y = NULL, caption = FUENTE) + theme(panel.grid.major.x = element_blank())
+```
+
+```{r}
+#| label: tbl-empresas-ley
+#| tbl-cap: "Principales empresas Ley 21.431. Promedio de ocupados mensuales desde 2020"
+tabla(mutate(top2, n = miles(n)), c("Plataforma", "Ocupados (promedio mensual)"), "lr")
+```
+
+## Características sociodemográficas
+
+```{r}
+#| include: false
+sexo <- prom_partic(ley, "sexo", 1)
+NAC <- c("152" = "Chilena", "170" = "Colombia", "862" = "Venezuela")
+nac <- full_join(prom_partic(filter(ley, periodo >= as.Date("2022-03-01"), periodo <= as.Date("2024-03-01")), "nacionalidad", 2),
+                 prom_partic(ley12, "nacionalidad", 2), "cod", suffix = c("_a", "_b")) %>%
+  filter(cod %in% as.numeric(names(NAC))) %>% mutate(pais = unname(NAC[as.character(cod)]))
+n_ <- function(p, v) nac[[v]][nac$pais == p]
+REG <- c("Tarapacá","Antofagasta","Atacama","Coquimbo","Valparaíso","O’Higgins","Maule","Biobío","La Araucanía",
+         "Los Lagos","Aysén","Magallanes","Metropolitana","Los Ríos","Arica y Parinacota","Ñuble")
+region <- prom_partic(ley12, "region", 2) %>% mutate(etiqueta = REG[cod])
+otras <- region %>% filter(cod != 13, p > 5) %>% arrange(desc(p))
+EDAD <- c("15 a 19 años","20 a 24 años","25 a 29 años","30 a 34 años","35 a 39 años","40 a 44 años","45 a 49 años",
+          "50 a 54 años","55 a 59 años","60 a 64 años","65 a 69 años","70 años o más")
+edad <- prom_partic(ley12, "tramo_edad", 2) %>% mutate(p = round(p, 1), etiqueta = EDAD[cod], acum = round(cumsum(p), 1))
+te <- arrange(edad, desc(p))
+dif <- function(x) formatC(abs(x), format = "f", digits = 1, decimal.mark = ",")
+mov <- function(x) if (x >= 0) "aumentó" else "cayó"
+```
+
+**Sexo.** Hay una marcada masculinización de la fuerza laboral: entre 2020 y `r ano_n(ULT)` los hombres representan en promedio un **`r pc(sexo$p[1])`** de los trabajadores, frente a un **`r pc(sexo$p[2])`** de mujeres.
+
+**Nacionalidad.** La nacionalidad chilena representa el **`r pc(n_("Chilena", "p_b"))`** del total en los últimos 12 meses, seguida por Venezuela (`r pc(n_("Venezuela", "p_b"))`) y Colombia (`r pc(n_("Colombia", "p_b"))`). Respecto de 2022-2023, la participación chilena `r mov(n_("Chilena", "p_b") - n_("Chilena", "p_a"))` `r dif(n_("Chilena", "p_b") - n_("Chilena", "p_a"))` puntos y la venezolana `r mov(n_("Venezuela", "p_b") - n_("Venezuela", "p_a"))` `r dif(n_("Venezuela", "p_b") - n_("Venezuela", "p_a"))` puntos (@fig-nacionalidad).
+
+```{r}
+#| label: fig-nacionalidad
+#| fig-cap: "Tres principales nacionalidades. 2022-2023 y últimos 12 meses (2025-2026)"
+#| fig-height: 2.7
+nac %>% select(pais, `2022-2023` = p_a, `2025-2026` = p_b) %>% pivot_longer(-pais) %>%
+  ggplot(aes(pais, value, fill = name)) + geom_col(position = position_dodge(.75), width = .7) +
+  geom_text(aes(label = pc(value)), position = position_dodge(.75), vjust = -.4, size = 2.7, color = "gray25") +
+  scale_fill_manual(values = c("2022-2023" = "#9CA9BA", "2025-2026" = AZUL)) +
+  scale_y_continuous(labels = pct_es, expand = expansion(c(0, .12))) + labs(x = NULL, y = NULL, caption = FUENTE) +
+  theme(panel.grid.major.x = element_blank())
+```
+
+**Región.** En los últimos 12 meses, la Región Metropolitana concentra el **`r pc(region$p[region$cod == 13])`** del total. Fuera de la RM, solo `r enumera(paste0(otras$etiqueta, " (", pc(otras$p), ")"))` superan el 5% (@fig-region).
+
+```{r}
+#| label: fig-region
+#| fig-cap: "Distribución por región. Promedio de los últimos 12 meses"
+#| fig-height: 4
+barras(region %>% arrange(desc(p)) %>% transmute(etiqueta, valor = p), CELESTE, 2)
+```
+
+**Edad.** El tramo de `r te$etiqueta[1]` presenta la mayor participación (`r pc(te$p[1], 1)`), seguido por `r te$etiqueta[2]` (`r pc(te$p[2], 1)`) y `r te$etiqueta[3]` (`r pc(te$p[3], 1)`). El `r pc(edad$acum[edad$cod == 5], 1)` de los trabajadores tiene entre 15 y 39 años (@tbl-edad).
+
+```{r}
+#| label: tbl-edad
+#| tbl-cap: "Distribución por tramo de edad. Promedio de los últimos 12 meses"
+tabla(transmute(edad, etiqueta, pc(p, 1), pc(acum, 1)), c("Tramo de edad", "Porcentaje", "Acumulado"), "lrr")
+```
+
+## Informalidad
+
+```{r}
+#| include: false
+# Medición ANTERIOR del INE: ocup_form. Desde SON 2026 el INE la entrega vacía y no se
+# puede reconstruir para plataformas (ocup_form_cise e i4/i5 ya aplican el criterio nuevo).
+inf <- ley %>% filter(!is.na(ocup_form)) %>% group_by(periodo) %>%
+  summarise(formal = round(sum(fact_cal[ocup_form == 1]) / sum(fact_cal) * 100, 2),
+            informal = round(sum(fact_cal[ocup_form == 2]) / sum(fact_cal) * 100, 2))
+ui <- inf[nrow(inf), ]; imax <- inf[which.max(inf$informal), ]; imin <- inf[which.min(inf$informal), ]
+# Medición nueva (CISO-18) en el último trimestre
+nueva <- read_parquet(ruta(ano_n(ULT), mes_n(ULT)),
+    col_select = c("activ", "fact_cal", "plataformas_digitales", "pd_especifique", "ocup_form_ciso")) %>%
+  filter(activ == 1, plataformas_digitales == 1, es_ley(pd_especifique)) %>%
+  summarise(p = sum(fact_cal[ocup_form_ciso == 2]) / sum(fact_cal) * 100) %>% pull(p)
+```
+
+**Cambio en la medición de la informalidad.** El 30 de diciembre de 2026 el INE [actualizó su medición oficial de la informalidad laboral](https://www.ine.gob.cl/sala-de-prensa/prensa/general/noticia/2026/12/30/ine-actualiza-la-medici%C3%B3n-oficial-de-la-informalidad-laboral-en-la-encuesta-nacional-de-empleo), alineándola con los estándares de la OIT de 2023. El cambio es decisivo para este sector: como la boleta electrónica que emite la plataforma a nombre del trabajador (Ley 21.431) ahora equivale a una boleta de honorarios, desde marzo de 2024 quienes trabajan bajo esa modalidad se clasifican automáticamente como ocupados formales. Con el nuevo criterio, prácticamente todos los trabajadores de plataformas Ley 21.431 son formales: en `r trim_corto(ULT)` la informalidad del grupo es de solo `r pc(nueva)`, frente a `r pc(ui$informal)` en `r trim_corto(ui$periodo)` con la medición anterior. Esa diferencia responde al cambio de criterio y no a una mejora efectiva en sus condiciones de trabajo. Por eso, las cifras de informalidad que siguen corresponden a la **medición anterior**, disponible para este grupo hasta `r trim_corto(ui$periodo)`, y no son comparables con la nueva serie oficial.
+
+```{r}
+#| label: fig-informalidad
+#| fig-cap: "Formalidad e informalidad en la primera ocupación, plataformas Ley 21.431. Medición anterior del INE"
+inf %>% select(periodo, Formal = formal, Informal = informal) %>% pivot_longer(-periodo) %>%
+  ggplot(aes(periodo, value, color = name)) + geom_line(linewidth = .7) + geom_point(size = .9) +
+  scale_color_manual(values = c(Formal = "#1D9E75", Informal = "#D85A30")) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") + scale_y_continuous(labels = pct_es, limits = c(0, 100)) +
+  labs(x = NULL, y = NULL, caption = FUENTE) + theme(panel.grid.major.x = element_blank())
+```
+
+Entre 2020 y 2021 la informalidad se mantuvo alta, con un máximo de `r pc(imax$informal)` en `r mes_largo(imax$periodo)`. Desde mediados de 2024 se observa la caída más marcada, hasta el mínimo de la serie, `r pc(imin$informal)`, en `r mes_largo(imin$periodo)`, coincidiendo con la entrada en régimen de resoluciones del SII vinculadas a la Ley 21.431. En `r trim_corto(ui$periodo)`, último trimestre con la medición anterior, la informalidad se ubica en `r pc(ui$informal)`, por lo que la formalización no ha sido un proceso lineal ni está consolidada.
+
+## Características de la ocupación
+
+```{r}
+#| include: false
+CIUO <- c("Directores y gerentes", "Profesionales científicos e intelectuales", "Técnicos y profesionales de nivel medio",
+  "Personal de apoyo administrativo", "Trabajadores de los servicios y vendedores de comercios y mercados",
+  "Agricultores y trabajadores calificados agropecuarios, forestales y pesqueros",
+  "Oficiales, operarios y artesanos de artes mecánicas y de otros oficios",
+  "Operadores de instalaciones y máquinas y ensambladores", "Ocupaciones elementales", "Otros no identificados")
+CAT <- c("Empleador/a", "Cuenta propia", "Asalariado/a del sector privado", "Asalariado/a del sector público",
+  "Personal de servicio doméstico puertas afuera", "Personal de servicio doméstico puertas adentro", "Familiar o personal no remunerado")
+prom12 <- function(var, glosa) partic(ley, var, 1) %>% filter(periodo >= INI12) %>% group_by(cod) %>%
+  summarise(p = round(Reduce(`+`, p) / n(), 1)) %>%   # suma simple: mismo redondeo que el dashboard
+  filter(cod %in% seq_along(glosa)) %>% mutate(etiqueta = glosa[cod]) %>% arrange(desc(p))
+ciuo <- prom12("b1", CIUO); cat_oc <- prom12("categoria_ocupacion", CAT)
+cp <- partic(ley, "categoria_ocupacion", 2) %>% filter(cod == 2)
+```
+
+El **`r pc(ciuo$p[ciuo$cod == 8], 1)`** de los ocupados se clasifica en "Operadores de instalaciones y máquinas y ensambladores", que incluye a conductores de motocicletas (8321) y de automóviles, taxis y camionetas (8322) (@tbl-ciuo). El **`r pc(cat_oc$p[cat_oc$cod == 2], 1)`** trabaja por cuenta propia (@tbl-categoria y @fig-cuenta-propia).
+
+```{r}
+#| label: tbl-ciuo
+#| tbl-cap: "Ocupación (CIUO-08.CL). Promedio de los últimos 12 meses"
+tabla(filter(ciuo, p > 0 | cod < 10) %>% transmute(etiqueta, pc(p, 1)), c("Gran grupo", "Porcentaje"), "lr")
+```
+
+```{r}
+#| label: tbl-categoria
+#| tbl-cap: "Categoría en la ocupación. Promedio de los últimos 12 meses"
+tabla(transmute(cat_oc, etiqueta, pc(p, 1)), c("Categoría", "Porcentaje"), "lr")
+```
+
+```{r}
+#| label: fig-cuenta-propia
+#| fig-cap: "Porcentaje de trabajadores por cuenta propia, plataformas Ley 21.431"
+#| fig-height: 2.8
+linea(cp, "p", CELESTE, NULL) + scale_y_continuous(labels = pct_es, limits = c(0, 100))
+```
+
+### Autonomía y dependencia frente a clientes y proveedores
+
+```{r}
+#| include: false
+DEC <- c(do_1 = "Horario de trabajo", do_2 = "Lugar, rutas o zonas", do_3 = "Producto o servicio", do_4 = "Precio")
+ACT <- c(de_3 = "Vehículo de transporte", de_2 = "Maquinaria", de_1 = "Local o predio")
+PAGO <- c(re4 = "Cobro por servicio prestado", re3 = "Comisión", re1 = "Sueldo, salario o jornal", re5 = "Propina",
+          re2 = "Por pieza o unidad vendida", re6 = "Ganancias del negocio")
+a <- read_parquet(ruta(ano_n(ULT), mes_n(ULT)), col_select = all_of(c("activ", "fact_cal", "estrato", "conglomerado",
+  "plataformas_digitales", "pd_especifique", "categoria_ocupacion", names(DEC), names(PAGO),
+  paste0(names(ACT), "a"), paste0(names(ACT), "b"))))
+en_ley <- a$activ %in% 1 & a$plataformas_digitales %in% 1 & es_ley(a$pd_especifique)
+ind <- en_ley & a$categoria_ocupacion %in% 1:2     # empleadores y cuenta propia
+dep <- en_ley & a$categoria_ocupacion %in% 3:6     # asalariados
+w <- a$fact_cal
+pct <- function(dom, cond) round(sum(w[dom & cond]) / sum(w[dom]) * 100, 1)
+# IC 95%: linealización de Taylor sobre el diseño completo (estrato y conglomerado)
+ic95 <- function(dom, cond) {
+  W <- sum(w[dom]); p <- sum(w[dom & cond]) / W
+  v <- tibble(e = a$estrato, k = a$conglomerado, z = ifelse(dom, w * (cond - p) / W, 0)) %>%
+    group_by(e, k) %>% summarise(z = sum(z), .groups = "drop_last") %>%
+    summarise(v = if (n() > 1) n() / (n() - 1) * sum((z - mean(z))^2) else 0) %>% pull(v) %>% sum()
+  round(c(max(0, p - 1.96 * sqrt(v)), min(1, p + 1.96 * sqrt(v))) * 100, 1)
+}
+ic_txt <- function(x) paste(pc(x[1], 1), "a", pc(x[2], 1))
+r_ <- function(v) a[[v]]
+trab <- sapply(names(DEC), function(v) pct(ind, r_(v) %in% 1:2))
+n_dec <- Reduce(`+`, lapply(names(DEC), function(v) as.integer(r_(v) %in% 1:2)))
+indice <- tibble(k = 0:4, etiqueta = c("Ninguna", "Solo una", "Dos", "Tres", "Las cuatro")) %>% rowwise() %>%
+  mutate(p = pct(ind, n_dec == k), n = sum(ind & n_dec == k), lo = ic95(ind, n_dec == k)[1], hi = ic95(ind, n_dec == k)[2]) %>% ungroup()
+activos <- tibble(v = names(ACT), etiqueta = ACT) %>% rowwise() %>%
+  mutate(propio = pct(ind, r_(paste0(v, "a")) %in% 1 & r_(paste0(v, "b")) %in% 1),
+         tercero = pct(ind, r_(paste0(v, "a")) %in% 1 & !(r_(paste0(v, "b")) %in% 1)),
+         no_usa = pct(ind, !(r_(paste0(v, "a")) %in% 1))) %>% ungroup()
+pago <- tibble(v = names(PAGO), etiqueta = PAGO) %>% rowwise() %>%
+  mutate(i = pct(ind, r_(v) %in% 1), s = pct(dep, r_(v) %in% 1)) %>% ungroup()
+```
+
+Los independientes (empleadores y cuenta propia) son el **`r pc(pct(en_ley, ind), 1)`** de los ocupados en plataformas Ley 21.431 en `r trim_corto(ULT)` (`r sum(ind)` casos en la muestra). El **`r pc(trab[1], 1)`** declara decidir su horario, pero solo el **`r pc(trab[2], 1)`** decide el lugar, las rutas o las zonas donde trabaja, el **`r pc(trab[3], 1)`** el producto o servicio que ofrece y el **`r pc(trab[4], 1)`** el precio que cobra. En esas tres dimensiones la decisión recae principalmente en un cliente o un proveedor (@fig-decide).
+
+```{r}
+#| label: fig-decide
+#| fig-cap: "¿Quién decide? Porcentaje de independientes según quién toma cada decisión"
+#| fig-height: 2.8
+tibble(v = names(DEC), etiqueta = DEC) %>% rowwise() %>%
+  mutate(`Trabajador (o su socio)` = pct(ind, r_(v) %in% 1:2), `Un cliente` = pct(ind, r_(v) %in% 3),
+         `Un proveedor` = pct(ind, r_(v) %in% 4), `Otro / no sabe` = pct(ind, !(r_(v) %in% 1:4))) %>% ungroup() %>%
+  select(-v) %>% pivot_longer(-etiqueta, names_to = "quien", values_to = "valor") %>%
+  apiladas(c("Trabajador (o su socio)" = AZUL, "Un cliente" = NARANJA, "Un proveedor" = VERDE, "Otro / no sabe" = GRIS))
+```
+
+**Índice de autonomía.** De las cuatro decisiones, el **`r pc(indice$p[2], 1)`** toma solo una (IC 95%: `r ic_txt(c(indice$lo[2], indice$hi[2]))`) y el **`r pc(indice$p[5], 1)`** toma las cuatro (IC 95%: `r ic_txt(c(indice$lo[5], indice$hi[5]))`) (@tbl-indice).
+
+```{r}
+#| label: tbl-indice
+#| tbl-cap: "Índice de autonomía: cuántas de las cuatro decisiones toma el trabajador o su socio"
+tabla(rowwise(indice) %>% transmute(etiqueta, pc(p, 1), ic_txt(c(lo, hi)), n), c("Decisiones", "Porcentaje", "IC 95%", "Casos"), "lrrr")
+```
+
+**Activos de trabajo.** El vehículo es el activo central: el **`r pc(activos$propio[1], 1)`** usa uno propio o arrendado por el mismo trabajador y el **`r pc(activos$tercero[1], 1)`** usa uno de un tercero o socio (@fig-activos).
+
+```{r}
+#| label: fig-activos
+#| fig-cap: "Uso y propiedad de los activos de trabajo. Porcentaje de independientes"
+#| fig-height: 2.5
+activos %>% select(etiqueta, `Propio o arrendado por el trabajador` = propio, `De un tercero o socio` = tercero, `No usa` = no_usa) %>%
+  pivot_longer(-etiqueta, names_to = "quien", values_to = "valor") %>%
+  apiladas(c("Propio o arrendado por el trabajador" = AZUL, "De un tercero o socio" = NARANJA, "No usa" = GRIS))
+```
+
+**Forma de pago.** El cobro por servicio prestado alcanza al **`r pc(pago$i[1], 1)`** de los independientes (@tbl-pago). Entre los asalariados hay solo `r sum(dep)` casos, por lo que sus cifras son referenciales.
+
+```{r}
+#| label: tbl-pago
+#| tbl-cap: "Forma de pago: porcentaje que responde \"Sí\" a cada una (admite más de una)"
+tabla(transmute(pago, etiqueta, pc(i, 1), pc(s, 1)), c("Forma de pago", paste0("Independientes (n=", sum(ind), ")"),
+  paste0("Asalariados (n=", sum(dep), ")")), "lrr")
+```
+
+*Nota metodológica.* Las preguntas sobre quién decide y sobre activos de trabajo se hacen solo a ocupados no asalariados. La ENE no incluye "la plataforma" entre las alternativas de respuesta: "cliente" y "proveedor" pueden referirse tanto al usuario final como a la plataforma, por lo que ninguna de las dos categorías debe leerse directamente como control de la empresa. La muestra es pequeña y las categorías con menos de 20 casos son referenciales.
+
+## Salarios en 2025
+
+```{r}
+#| include: false
+par_esi <- tibble(ano = 2020:2025, archivo = paste0("esi_", c("2020-personas", "2021", "2022", "2023", "2024", "2025_personas"), ".rdata"),
+                  imm_bruto = c(326500, 337000, 400000, 460000, 500000, 529000)) %>% mutate(imm_neto = round(imm_bruto * 430077 / 529000))
+num <- function(x) as.numeric(unclass(x))
+# Ocupados Ley 21.431 del trimestre oct-dic de cada año, unidos con la ESI por idrph
+unir_esi <- function(ano_i, archivo) {
+  e <- new.env(); load(file.path(RAIZ, "input", archivo), envir = e)
+  base <- get("base", envir = e) %>% transmute(idrph, estrato = as.character(unclass(estrato)), conglomerado = as.character(unclass(conglomerado)),
+    fact_cal_y = num(fact_cal), d4_dias = num(d4_dias), d4_horas = num(d4_horas), fact_cal_esi = num(fact_cal_esi), ing_t_p = num(ing_t_p))
+  read_parquet(ruta(ano_i, 11), col_select = c("idrph", "fact_cal", "plataformas_digitales", "pd_especifique")) %>%
+    filter(plataformas_digitales %in% 1, es_ley(pd_especifique)) %>% select(idrph, fact_cal_ene = fact_cal) %>%
+    left_join(base, by = "idrph") %>%
+    mutate(ano = ano_i, horas_mes = d4_horas * d4_dias, itp_hora = ing_t_p / horas_mes, itp_hora = ifelse(is.finite(itp_hora), itp_hora, NA))
+}
+esi <- bind_rows(Map(unir_esi, par_esi$ano, par_esi$archivo))
+estimar <- function(x) {
+  v <- filter(x, !is.na(fact_cal_esi), fact_cal_esi > 0)
+  s <- as_survey_design(v, ids = conglomerado, strata = estrato, weights = fact_cal_esi) %>%
+    summarise(m = survey_mean(ing_t_p, na.rm = TRUE, vartype = "ci"), md = survey_median(ing_t_p, na.rm = TRUE, vartype = "ci"))
+  tibble(n = nrow(x), media = s$m, media_lo = s$m_low, media_hi = s$m_upp,
+         mediana = matrixStats::weightedMedian(v$ing_t_p, v$fact_cal_esi, na.rm = TRUE), mediana_lo = s$md_low, mediana_hi = s$md_upp)
+}
+ing <- esi %>% group_by(ano) %>% group_modify(~ estimar(.x)) %>% ungroup() %>% left_join(par_esi, "ano")
+s25 <- filter(ing, ano == 2025); e25 <- filter(esi, ano == 2025)
+horas25 <- weighted.mean(e25$horas_mes, e25$fact_cal_y, na.rm = TRUE)
+hora <- filter(e25, !is.na(fact_cal_esi), fact_cal_esi > 0) %>% as_survey_design(ids = conglomerado, strata = estrato, weights = fact_cal_esi) %>%
+  summarise(m = survey_mean(itp_hora, na.rm = TRUE, vartype = "ci"), md = survey_median(itp_hora, na.rm = TRUE, vartype = "ci"))
+hora_mediana <- with(filter(e25, !is.na(itp_hora), !is.na(fact_cal_esi)), { o <- order(itp_hora); itp_hora[o][which(cumsum(fact_cal_esi[o]) / sum(fact_cal_esi) >= .5)[1]] })
+min_neto <- s25$imm_neto / 176; min_ley <- min_neto * 1.2
+```
+
+La ENE no incluye preguntas sobre salarios; se complementa con la Encuesta Suplementaria de Ingresos (ESI), cuyos últimos datos corresponden al trimestre octubre - diciembre de 2025. En ese trimestre se registraron `r miles(sum(e25$fact_cal_ene))` trabajadores de plataformas Ley 21.431 (`r nrow(e25)` personas en la muestra). El ingreso mensual promedio fue de **`r pesos(s25$media)`** y la mediana **`r pesos(s25$mediana)`**.
+
+El ingreso mínimo mensual neto de referencia era `r pesos(s25$imm_neto)`. Por hora, el mínimo neto es `r pesos(min_neto)`, y con el recargo del 20% de la Ley 21.431 sube a **`r pesos(min_ley)`**. Los trabajadores promediaron `r formatC(horas25, format = "f", digits = 1, decimal.mark = ",")` horas mensuales, con un ingreso promedio por hora de **`r pesos(hora$m)`** (`r pesos(round(hora$m) - min_ley)` sobre el mínimo legal).
+
+Hay solo `r sum(!is.na(e25$itp_hora))` casos válidos para la estimación por hora, por lo que los intervalos de confianza son amplios: la media va de `r pesos(hora$m_low)` a `r pesos(hora$m_upp)`, y la mediana de `r pesos(hora$md_low)` a `r pesos(hora$md_upp)` (@fig-hora). Las estimaciones no son estadísticamente superiores a los montos legales mínimos.
+
+```{r}
+#| label: fig-hora
+#| fig-cap: "Ingreso por hora en 2025: media y mediana con IC 95%"
+#| fig-height: 2.3
+tibble(e = c("Media", "Mediana"), x = c(hora$m, hora_mediana), lo = c(hora$m_low, hora$md_low), hi = c(hora$m_upp, hora$md_upp)) %>%
+  ggplot(aes(x, factor(e, c("Mediana", "Media")), color = e)) + geom_errorbar(aes(xmin = lo, xmax = hi), width = .2, orientation = "y") +
+  geom_point(size = 3) + geom_text(aes(label = paste0("$", miles(x))), vjust = 2.1, hjust = 0, size = 2.9, show.legend = FALSE) +
+  geom_vline(xintercept = min_ley, linetype = "dashed", color = ROJO) +
+  annotate("text", x = min_ley, y = 2.55, label = paste0("Mínimo legal + 20%: $", miles(min_ley)), color = ROJO, size = 2.7, hjust = 1.05) +
+  scale_color_manual(values = c(Media = "steelblue4", Mediana = "darkorange3")) +
+  scale_x_continuous(labels = label_number(prefix = "$", big.mark = ".", decimal.mark = ","), limits = c(0, 8000)) +
+  labs(x = NULL, y = NULL, caption = "Fuente: elaboración propia en base a ENE y ESI (INE).") + theme(legend.position = "none")
+```
+
+```{r}
+#| label: fig-ingreso
+#| fig-cap: "Ingreso mensual del trabajo 2020-2025: media y mediana con IC 95%"
+#| fig-height: 3.6
+bind_rows(transmute(ing, ano, n, imm_neto, e = "Media", x = media, lo = media_lo, hi = media_hi),
+          transmute(ing, ano, n, imm_neto, e = "Mediana", x = mediana, lo = mediana_lo, hi = mediana_hi)) %>%
+  mutate(eje = factor(paste0(ano, "\n(n = ", n, ")"))) %>%
+  ggplot(aes(eje, x, fill = e)) + geom_col(position = position_dodge(.75), width = .7) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), position = position_dodge(.75), width = .15, linewidth = .4, color = "gray25") +
+  geom_segment(aes(x = as.numeric(eje) - .45, xend = as.numeric(eje) + .45, y = imm_neto, yend = imm_neto),
+               linetype = "dashed", color = "#B91C1C", linewidth = .5) +
+  scale_fill_manual(values = c(Media = "#1F4E79", Mediana = "#D97706")) +
+  scale_y_continuous(labels = label_number(prefix = "$", big.mark = ".", decimal.mark = ","), breaks = seq(0, 9e5, 1e5)) +
+  labs(x = NULL, y = NULL, caption = "Línea roja: ingreso mínimo mensual neto. Pesos nominales.\nFuente: elaboración propia en base a ENE y ESI (INE).") +
+  theme(panel.grid.major.x = element_blank())
+```
+
+La @fig-ingreso considera el trimestre octubre - diciembre de cada año y a los ocupados en plataformas Ley 21.431 (n = `r enumera(ing$n)` entre 2020 y 2025). Los IC de 2024 y 2025 son amplios, por lo que las diferencias entre años no son concluyentes.
+
+# Plataformas Ley 21.431 como segunda ocupación
+
+```{r}
+#| include: false
+top_seg <- top_marcas(seg, primera_ley(seg$sda_pd_especifique))
+```
+
+Entre las plataformas reportadas como segunda ocupación destacan Uber y Uber Eats (@tbl-segunda). En total, los ocupados que reportan tener una segunda ocupación en plataformas Ley 21.431 promedian las **`r miles(mean(round(serie$segunda)))`** personas mensuales; en el último trimestre con datos suman **`r miles(u$segunda)`**. Sumando primera y segunda ocupación, los trabajadores de plataformas Ley 21.431 alcanzan las **`r miles(u$ambas)`** personas en el último trimestre (@fig-tres).
+
+```{r}
+#| label: fig-tres
+#| fig-cap: "Ocupados en plataformas Ley 21.431: primera ocupación, segunda ocupación y suma"
+serie %>% select(periodo, `1ª ocupación` = ley, `2ª ocupación` = segunda, `Suma 1ª + 2ª` = ambas) %>% pivot_longer(-periodo) %>%
+  ggplot(aes(periodo, value, color = name)) + geom_line(linewidth = .7) +
+  scale_color_manual(values = c("1ª ocupación" = ROJO, "2ª ocupación" = AZUL, "Suma 1ª + 2ª" = "#6A0DAD")) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") + scale_y_continuous(labels = num_es) +
+  labs(x = NULL, y = "Número de personas", caption = FUENTE) + theme(panel.grid.major.x = element_blank())
+```
+
+```{r}
+#| label: tbl-segunda
+#| tbl-cap: "Principales plataformas en la segunda ocupación. Promedio de ocupados mensuales desde 2020"
+tabla(mutate(top_seg, n = miles(n)), c("Plataforma", "Ocupados (promedio mensual)"), "lr")
+```
+
+# Empresas con mayor crecimiento (últimos 4 años)
+
+```{r}
+#| include: false
+BASE <- meses_antes(ULT, 48)
+# Cada trabajador cuenta una vez por cada marca que declara
+emp <- ley %>% filter(periodo %in% c(BASE, ULT)) %>% mutate(marca = lapply(as.character(pd_especifique), marcas_ley)) %>%
+  select(periodo, fact_cal, marca) %>% unnest(marca) %>% group_by(marca, t = ifelse(periodo == BASE, "ini", "fin")) %>%
+  summarise(n = round(sum(fact_cal)), .groups = "drop") %>% pivot_wider(names_from = t, values_from = n, values_fill = 0) %>%
+  mutate(var = ifelse(ini == 0, Inf, round((fin - ini) / ini * 100, 1))) %>% arrange(desc(var), desc(fin))
+nuevas <- filter(emp, is.infinite(var), fin >= 250); crecen <- filter(emp, is.finite(var), var > 0)
+caen <- filter(emp, var < 0, var > -100) %>% arrange(var); cero <- filter(emp, var == -100)
+vr <- function(x) paste0(ifelse(x > 0, "+", ""), format(round(x), big.mark = ".", decimal.mark = ",", trim = TRUE), "%")
+ub <- filter(emp, marca == "UBER")
+```
+
+Comparando el trimestre `r trim_sigla(ULT)` con `r trim_sigla(BASE)`, un primer grupo de empresas registra crecimiento desde cero ocupados, entre las que destacan `r enumera(paste0(nuevas$marca, " (", sapply(nuevas$fin, miles), ")"))`. Entre las empresas presentes en ambos períodos, **`r crecen$marca[1]`** presenta la mayor variación porcentual positiva, pasando de `r miles(crecen$ini[1])` a `r miles(crecen$fin[1])` ocupados (`r vr(crecen$var[1])`), seguida por `r enumera(paste0(crecen$marca[2:4], " (", vr(crecen$var[2:4]), ")"))`. UBER, la plataforma de mayor tamaño, pasó de `r miles(ub$ini)` a `r miles(ub$fin)` ocupados. En el otro extremo, `r caen$marca[1]` (`r vr(caen$var[1])`) reporta la principal caída entre las empresas que siguen operando, y un grupo pasó de tener ocupados en `r ano_n(BASE)` a cero en `r ano_n(ULT)`: `r enumera(cero$marca)`. Las cifras por empresa provienen de pocos casos muestrales y varían mucho entre trimestres.
+
+```{r}
+#| label: tbl-empresas
+#| tbl-cap: "Variación de ocupados por empresa, plataformas Ley 21.431"
+tabla(transmute(emp, marca, sapply(ini, miles), sapply(fin, miles), ifelse(is.infinite(var), "Nueva", pc(var, 1))),
+      c("Plataforma", trim_sigla(BASE), trim_sigla(ULT), "Variación"), "lrrr")
+```
+
+*Nota metodológica.* El campo abierto de la ENE en que la persona declara la plataforma admite más de un nombre en una misma respuesta, separados solo por un espacio (por ejemplo "UBER EATS UBER" o "DIDI CABIFY INDRIVE"). Las respuestas se descomponen en marcas canónicas mediante coincidencia de la expresión más larga primero, de modo que "Uber Eats" no se parta en "Uber" + "Eats". En la @tbl-empresas cada trabajador se cuenta una vez por cada marca declarada, por lo que la suma de las columnas supera el total de trabajadores. En la @tbl-empresas-todas, la @tbl-empresas-ley y la @tbl-segunda, en cambio, cada trabajador se asigna únicamente a la primera empresa que declara. Facebook Marketplace se contabiliza como una sola marca (MARKETPLACE).
+
+# Sobre el proyecto {.unnumbered}
+
+Todos los datos son públicos y fueron descargados desde [el sitio web del INE](https://www.ine.gob.cl/estadisticas-por-tema/mercado-laboral). La última actualización corresponde al trimestre `r trim_largo(ULT)` (`r trim_sigla(ULT)`). La informalidad se calcula con la medición anterior del INE, previa a la actualización metodológica del 30 de diciembre de 2026, y llega hasta `r trim_corto(ui$periodo)`.
+
+La versión interactiva de este informe está disponible en <https://nicolasrattor.github.io/monitoreo-plataformas-digitales-dashboard/>.

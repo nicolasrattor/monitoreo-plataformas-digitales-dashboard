@@ -1,0 +1,5 @@
+informe_plataformas.qmd: replica en PDF el dashboard, recalculando todo desde ../input.
+Para actualizar: agregar el trimestre nuevo en input/data y presionar Render en RStudio
+(o "quarto render informe_plataformas.qmd" desde esta carpeta).
+Requiere Quarto, LaTeX (xelatex) y los paquetes: arrow, dplyr, tidyr, ggplot2, scales, knitr, survey, srvyr, matrixStats.
+Esta carpeta tiene su propio _quarto.yml para que el PDF quede acá y no en docs/.
